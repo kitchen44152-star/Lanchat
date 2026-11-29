@@ -31,7 +31,17 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Two-emulator QA
-        run: bash .github/scripts/qa2.sh
+        run: |
+          set +e
+          bash .github/scripts/qa2.sh
+          rc=$?
+          {
+            echo '## QA results'
+            echo '```'
+            cat emu-qa-out/results.txt 2>/dev/null || echo 'no results file'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
       - uses: actions/upload-artifact@v7
         if: always()
         with:
