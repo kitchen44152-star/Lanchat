@@ -348,4 +348,5 @@ dbq $S1 alpha "SELECT nodeId||':'||displayName||':'||trustStatus FROM peers" > $
 cat $OUT/alpha-peers.txt
 echo "== summary: PASS=$PASS FAIL=$FAIL SKIP=$SKIP ==" | tee -a $OUT/results.txt
 [ "$FAIL" = "0" ] || exit 1
+[ "$SKIP" = "0" ] || { echo "cases skipped: a case could not run"; exit 1; }
 echo done
