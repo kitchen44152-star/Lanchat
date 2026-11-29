@@ -57,8 +57,8 @@ interface ConversationDao {
     @Query("DELETE FROM conversations WHERE conversationId = :conversationId AND conversationId != 'BROADCAST_GLOBAL'")
     suspend fun deleteConversation(conversationId: String)
 
-    @Query("DELETE FROM conversations WHERE conversationId != 'BROADCAST_GLOBAL'")
-    suspend fun deleteAllUserConversations()
+    @Query("DELETE FROM conversations")
+    suspend fun clearAllConversations()
 }
 
 @Dao
