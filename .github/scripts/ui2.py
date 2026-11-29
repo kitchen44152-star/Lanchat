@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # UI driver for the Lanchat emulator QA job.
 # usage: ui2.py SERIAL COMMAND [args]
-# commands: texts | nodes | tap TEXT [IDX] | tapexact TEXT | tapdesc DESC | edit | type TEXT
-#           waittext TEXT [SECONDS] | exists TEXT | toggle [IDX] | tapxy X Y | scroll N
+# commands: texts | nodes | size | tap TEXT [IDX] | tapmain TEXT [IDX] | tapexact TEXT
+#           tapdesc DESC | tapnav TAB | edit | editbottom | type TEXT | waittext TEXT [SECONDS]
+#           exists TEXT | toggle [IDX] | scroll N
 import subprocess, sys, re, time, xml.etree.ElementTree as ET
 
 ser = sys.argv[1]
@@ -37,12 +38,24 @@ def label(n):
     return ((n.get('text') or '') + ' ' + (n.get('content-desc') or '')).strip()
 
 
-def tapnode(n):
+def box(n):
     m = re.findall(r'\d+', n.get('bounds') or '')
     if len(m) < 4:
+        return None
+    return int(m[0]), int(m[1]), int(m[2]), int(m[3])
+
+
+def screen_h():
+    m = re.search(r'(\d+)x(\d+)', adb('shell', 'wm', 'size'))
+    return int(m.group(2)) if m else 2400
+
+
+def tapnode(n):
+    b = box(n)
+    if not b:
         return False
-    x = (int(m[0]) + int(m[2])) // 2
-    y = (int(m[1]) + int(m[3])) // 2
+    x = (b[0] + b[2]) // 2
+    y = (b[1] + b[3]) // 2
     adb('shell', 'input', 'tap', str(x), str(y))
     print('TAPPED', label(n), x, y)
     return True
@@ -59,6 +72,9 @@ elif cmd == 'nodes':
         print(n.get('class'), '|', n.get('text'), '|', n.get('content-desc'),
               '| checkable=', n.get('checkable'), '| checked=', n.get('checked'), '|', n.get('bounds'))
 
+elif cmd == 'size':
+    print(adb('shell', 'wm', 'size').strip())
+
 elif cmd == 'tap':
     want = sys.argv[3].lower()
     idx = int(sys.argv[4]) if len(sys.argv) > 4 else 0
@@ -67,6 +83,39 @@ elif cmd == 'tap':
         print('NOTFOUND', want)
         sys.exit(1)
     sys.exit(0 if tapnode(hits[idx]) else 1)
+
+elif cmd == 'tapmain':
+    # substring match below the app's top status bar, so a header chip cannot win
+    want = sys.argv[3].lower()
+    idx = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+    H = screen_h()
+    hits = []
+    for n in nodes(dump()):
+        b = box(n)
+        if not b or want not in label(n).lower():
+            continue
+        if (b[1] + b[3]) // 2 > H * 0.12:
+            hits.append(n)
+    if len(hits) <= idx:
+        print('NOTFOUND', want)
+        sys.exit(1)
+    sys.exit(0 if tapnode(hits[idx]) else 1)
+
+elif cmd == 'tapnav':
+    # bottom navigation item: exact label in the bottom quarter of the screen
+    want = sys.argv[3]
+    H = screen_h()
+    hits = []
+    for n in nodes(dump()):
+        b = box(n)
+        if not b or b[1] < H * 0.72:
+            continue
+        if (n.get('text') or '').strip() == want or (n.get('content-desc') or '').strip() == want:
+            hits.append(n)
+    if not hits:
+        print('NONAV', want)
+        sys.exit(1)
+    sys.exit(0 if tapnode(hits[0]) else 1)
 
 elif cmd == 'tapexact':
     want = sys.argv[3]
@@ -84,12 +133,15 @@ elif cmd == 'tapdesc':
     print('NODESC', want)
     sys.exit(1)
 
-elif cmd == 'edit':
-    for n in nodes(dump()):
-        if 'EditText' in (n.get('class') or ''):
-            sys.exit(0 if tapnode(n) else 1)
-    print('NOEDIT')
-    sys.exit(1)
+elif cmd in ('edit', 'editbottom'):
+    hits = [n for n in nodes(dump()) if 'EditText' in (n.get('class') or '')]
+    if not hits:
+        print('NOEDIT')
+        sys.exit(1)
+    if cmd == 'editbottom':
+        hits.sort(key=lambda n: (box(n) or (0, 0, 0, 0))[3])
+        hits = hits[-1:]
+    sys.exit(0 if tapnode(hits[0]) else 1)
 
 elif cmd == 'type':
     adb('shell', 'input', 'text', sys.argv[3].replace(' ', '%s'))
@@ -134,10 +186,6 @@ elif cmd == 'toggle':
     hits = [n for n in nodes(dump()) if n.get('checkable') == 'true']
     if len(hits) > idx:
         print('AFTER', hits[idx].get('checked'))
-
-elif cmd == 'tapxy':
-    adb('shell', 'input', 'tap', sys.argv[3], sys.argv[4])
-    print('TAPXY', sys.argv[3], sys.argv[4])
 
 elif cmd == 'scroll':
     n = int(sys.argv[3]) if len(sys.argv) > 3 else 1
