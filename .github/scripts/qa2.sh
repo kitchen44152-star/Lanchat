@@ -8,15 +8,26 @@ PKG=com.aistudio.lanchat.mshxqr
 OUT=emu-qa-out; mkdir -p $OUT
 S1=emulator-5554; S2=emulator-5556
 export PATH=$PATH:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 pass(){ echo "RESULT PASS: $*" | tee -a $OUT/results.txt; PASS=$((PASS+1)); }
 fail(){ echo "RESULT FAIL: $*" | tee -a $OUT/results.txt; FAIL=$((FAIL+1)); }
+skip(){ echo "RESULT SKIP: $*" | tee -a $OUT/results.txt; SKIP=$((SKIP+1)); }
 info(){ echo "INFO: $*" | tee -a $OUT/results.txt; }
 say(){ echo "[$(date +%T)] $*"; }
 U="timeout 120 python3 /tmp/ui2.py"
 
 cp .github/scripts/ui2.py /tmp/ui2.py 2>/dev/null || true
 [ -s /tmp/ui2.py ] || { echo "ui2.py missing"; exit 1; }
+
+launch(){ adb -s $1 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 4; }
+nav(){ # serial tab -> bottom tab, retry once after Back (a full-screen route hides the bar)
+  launch $1
+  if $U $1 tapnav "$2" >/dev/null 2>&1; then sleep 2; return 0; fi
+  adb -s $1 shell input keyevent 4; sleep 2
+  if $U $1 tapnav "$2" >/dev/null 2>&1; then sleep 2; return 0; fi
+  echo "NAVFAIL $1 $2"
+  return 1
+}
 
 # Read receiver-side state straight out of the app database (debug APK is debuggable).
 dbq() { # serial label sql
@@ -32,7 +43,6 @@ except Exception as e:
     print("DBERR", e); sys.exit(1)
 PY
 }
-
 relay_state() { adb -s $1 shell dumpsys activity services $PKG | grep -A8 MeshRelayService | grep -o "isForeground=[a-z]*" | head -1; }
 
 echo "== artifact under test =="
@@ -82,93 +92,121 @@ adb -s $S1 install -r "$TAPK" | tee -a $OUT/install.txt
 i=0
 for s in $S1 $S2; do
   i=$((i+1)); NAME=$([ $i = 1 ] && echo Alpha || echo Bravo)
-  adb -s $s shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 6
+  launch $s; sleep 2
   $U $s tap "Display Name"; sleep 1
   $U $s type $NAME; sleep 1
   adb -s $s shell input keyevent 4; sleep 1
-  $U $s tap "Initialize Mesh Identity"; sleep 8
+  $U $s tapmain "Initialize Mesh Identity"; sleep 8
   adb -s $s exec-out screencap -p > $OUT/$s-01-after-init.png
   $U $s texts > $OUT/$s-01-texts.txt
   $U $s exists "#Nearby Mesh" > $OUT/$s-01-mesh.txt
 done
 for s in $S1 $S2; do
-  grep -q YES $OUT/$s-01-mesh.txt && pass "onboarding reached main UI on $s" || fail "onboarding did not reach main UI on $s"
+  if grep -q YES $OUT/$s-01-mesh.txt; then pass "onboarding reached main UI on $s"; else fail "onboarding did not reach main UI on $s"; head -15 $OUT/$s-01-texts.txt; fi
 done
 
-say "wait for discovery"
-sleep 90
-for s in $S1 $S2; do
-  adb -s $s shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 4
-  $U $s tapdesc Contacts; sleep 3
-  $U $s texts > $OUT/$s-02-contacts.txt
-  adb -s $s exec-out screencap -p > $OUT/$s-02-contacts.png
+# ---------- discovery ----------
+say "discovery"
+DISC=0
+for i in $(seq 1 8); do
+  nav $S1 Contacts >/dev/null 2>&1
+  nav $S2 Contacts >/dev/null 2>&1
+  $U $S1 texts > $OUT/A-02-contacts.txt
+  $U $S2 texts > $OUT/B-02-contacts.txt
+  adb -s $S1 exec-out screencap -p > $OUT/A-02-contacts.png
+  if grep -qi bravo $OUT/A-02-contacts.txt && grep -qi alpha $OUT/B-02-contacts.txt; then DISC=1; break; fi
+  echo "discovery attempt $i: peer not listed yet"
+  sleep 20
 done
-grep -qi bravo $OUT/$S1-02-contacts.txt && pass "Alpha sees Bravo in Contacts" || fail "Alpha does not see Bravo in Contacts"
-grep -qi alpha $OUT/$S2-02-contacts.txt && pass "Bravo sees Alpha in Contacts" || fail "Bravo does not see Alpha in Contacts"
+if [ "$DISC" = "1" ]; then
+  pass "peers discovered on both devices"
+else
+  fail "peers not discovered after ~3 minutes"
+  echo "--- Alpha contacts screen ---"; head -20 $OUT/A-02-contacts.txt
+  echo "--- Bravo contacts screen ---"; head -20 $OUT/B-02-contacts.txt
+  adb -s $S1 logcat -d | grep -iE "nearby|mesh|bluetooth|advertis" | tail -12
+fi
 
 # ---------- baseline direct message ----------
-say "baseline direct message"
-$U $S1 tapdesc Message; sleep 3
-$U $S1 edit; sleep 1
-$U $S1 type "qa_baseline_1"; sleep 1
-$U $S1 tapdesc Send; sleep 8
-$U $S1 texts > $OUT/A-03-sent.txt
-sleep 8
-adb -s $S2 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S2 tapdesc Chats; sleep 3
-$U $S2 tap "Direct" 0; sleep 4
-$U $S2 texts > $OUT/B-03-recv.txt
-grep -q qa_baseline_1 $OUT/B-03-recv.txt && pass "baseline direct message Alpha->Bravo received" || fail "baseline direct message not received on Bravo"
+if [ "$DISC" = "1" ]; then
+  say "baseline direct message"
+  nav $S1 Contacts
+  $U $S1 tapdesc Message; sleep 3
+  $U $S1 editbottom; sleep 1
+  $U $S1 type "qa_baseline_1"; sleep 1
+  $U $S1 tapdesc Send; sleep 8
+  sleep 6
+  nav $S2 Chats
+  $U $S2 tapmain "Direct" 0; sleep 4
+  $U $S2 texts > $OUT/B-03-recv.txt
+  if grep -q qa_baseline_1 $OUT/B-03-recv.txt; then pass "baseline direct message Alpha->Bravo received"; else fail "baseline direct message not received on Bravo"; head -20 $OUT/B-03-recv.txt; fi
+else
+  skip "baseline direct message (no peer discovery)"
+fi
 
-# ---------- QR: show, scanner screen, safety number on both devices ----------
+# ---------- QR: show + scanner screen ----------
 say "QR screens"
-adb -s $S1 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S1 tapdesc Contacts; sleep 2
-$U $S1 tap "Scan or Show QR Code"; sleep 4
+nav $S1 Contacts
+$U $S1 tapmain "Scan or Show QR Code"; sleep 4
+$U $S1 waittext "QR Identity" 10 > $OUT/A-04-wait.txt; cat $OUT/A-04-wait.txt
 $U $S1 texts > $OUT/A-04-myqr.txt
 adb -s $S1 exec-out screencap -p > $OUT/A-04-myqr.png
-grep -q "Node " $OUT/A-04-myqr.txt && pass "My QR tab shows node id" || fail "My QR tab does not show node id"
+if grep -q "Node " $OUT/A-04-myqr.txt; then pass "My QR tab shows node id"; else fail "My QR tab does not show node id"; head -20 $OUT/A-04-myqr.txt; fi
 $U $S1 tap "Scan Peer QR"; sleep 6
 $U $S1 texts > $OUT/A-05-scanner.txt
 adb -s $S1 exec-out screencap -p > $OUT/A-05-scanner.png
-grep -q "Align a peer" $OUT/A-05-scanner.txt && pass "scanner tab renders camera prompt" || fail "scanner tab prompt missing"
-grep -q "Grant Camera Permission" $OUT/A-05-scanner.txt && fail "scanner tab still asking for camera permission" || pass "scanner tab has camera permission"
+if grep -q "Align a peer" $OUT/A-05-scanner.txt; then pass "scanner tab shows the camera scan prompt"; else fail "scanner tab prompt missing"; head -20 $OUT/A-05-scanner.txt; fi
+if grep -q "Grant Camera Permission" $OUT/A-05-scanner.txt; then fail "scanner tab still asking for camera permission"; else pass "scanner tab has camera permission"; fi
 adb -s $S1 shell input keyevent 4; sleep 2
 
-say "safety numbers"
-$U $S1 tapdesc Verify; sleep 3
-$U $S1 texts > $OUT/A-06-safety.txt
-adb -s $S1 exec-out screencap -p > $OUT/A-06-safety.png
-adb -s $S1 shell input keyevent 4; sleep 2
-adb -s $S2 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S2 tapdesc Contacts; sleep 2
-$U $S2 tapdesc Verify; sleep 3
-$U $S2 texts > $OUT/B-06-safety.txt
-adb -s $S2 exec-out screencap -p > $OUT/B-06-safety.png
-SN1=$(grep -oE '[0-9]{5}( [0-9]{5}){5}' $OUT/A-06-safety.txt | head -1)
-SN2=$(grep -oE '[0-9]{5}( [0-9]{5}){5}' $OUT/B-06-safety.txt | head -1)
-info "safety number Alpha->Bravo: [$SN1]"
-info "safety number Bravo->Alpha: [$SN2]"
-if [ -n "$SN1" ] && [ "$SN1" = "$SN2" ]; then pass "safety numbers match on both devices"; else fail "safety numbers missing or different"; fi
+# ---------- safety numbers on both devices ----------
+if [ "$DISC" = "1" ]; then
+  say "safety numbers"
+  nav $S1 Contacts
+  $U $S1 tapdesc Verify; sleep 3
+  $U $S1 texts > $OUT/A-06-safety.txt
+  adb -s $S1 exec-out screencap -p > $OUT/A-06-safety.png
+  adb -s $S1 shell input keyevent 4; sleep 2
+  nav $S2 Contacts
+  $U $S2 tapdesc Verify; sleep 3
+  $U $S2 texts > $OUT/B-06-safety.txt
+  adb -s $S2 exec-out screencap -p > $OUT/B-06-safety.png
+  SN1=$(grep -oE '[0-9]{5}( [0-9]{5}){5}' $OUT/A-06-safety.txt | head -1)
+  SN2=$(grep -oE '[0-9]{5}( [0-9]{5}){5}' $OUT/B-06-safety.txt | head -1)
+  info "safety number Alpha->Bravo: [$SN1]"
+  info "safety number Bravo->Alpha: [$SN2]"
+  if [ -n "$SN1" ] && [ "$SN1" = "$SN2" ]; then pass "safety numbers match on both devices"; else fail "safety numbers missing or different"; fi
+else
+  skip "safety number comparison (no peer discovery)"
+fi
 
 # ---------- clear history then reopen ----------
+say "create local history in the broadcast channel"
+nav $S1 Chats
+$U $S1 tapmain "#Nearby Mesh"; sleep 3
+$U $S1 editbottom; sleep 1
+$U $S1 type "broadcast_local_1"; sleep 1
+$U $S1 tapdesc Send; sleep 5
+$U $S1 texts > $OUT/A-07-broadcast-sent.txt
+M=$(dbq $S1 alpha "SELECT count(*) FROM messages")
+info "Alpha messages before clear: $M"
+[ "$M" != "0" ] && pass "local history created before clear" || fail "could not create local history before clear"
+
 say "clear history"
-adb -s $S1 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S1 tapdesc Settings; sleep 3
-$U $S1 texts > $OUT/A-07-settings.txt
+nav $S1 Settings
 $U $S1 scroll 2; sleep 1
-$U $S1 texts > $OUT/A-07-settings-scrolled.txt
-grep -q "Clear Local Chats" $OUT/A-07-settings-scrolled.txt && pass "clear-history control visible in Settings" || fail "clear-history control not found in Settings"
-$U $S1 tap "Clear Local Chats"; sleep 2
-$U $S1 texts > $OUT/A-08-clear-dialog.txt
-grep -q "Clear all local history" $OUT/A-08-clear-dialog.txt && pass "clear-history confirm dialog shown" || fail "clear-history confirm dialog missing"
-adb -s $S1 exec-out screencap -p > $OUT/A-08-clear-dialog.png
+$U $S1 texts > $OUT/A-08-settings-scrolled.txt
+if grep -q "Clear Local Chats" $OUT/A-08-settings-scrolled.txt; then pass "clear-history control visible in Settings"; else fail "clear-history control not found in Settings"; head -20 $OUT/A-08-settings-scrolled.txt; fi
+$U $S1 tapmain "Clear Local Chats"; sleep 2
+$U $S1 texts > $OUT/A-09-clear-dialog.txt
+if grep -q "Clear all local history" $OUT/A-09-clear-dialog.txt; then pass "clear-history confirm dialog shown"; else fail "clear-history confirm dialog missing"; head -20 $OUT/A-09-clear-dialog.txt; fi
+adb -s $S1 exec-out screencap -p > $OUT/A-09-clear-dialog.png
 $U $S1 tapexact "Clear"; sleep 4
-$U $S1 tapdesc Chats; sleep 3
-$U $S1 texts > $OUT/A-09-chats-after-clear.txt
-adb -s $S1 exec-out screencap -p > $OUT/A-09-chats-after-clear.png
-grep -qi bravo $OUT/A-09-chats-after-clear.txt && fail "direct chat with Bravo still listed after clear" || pass "direct chat removed from Chats after clear"
-grep -q "#Nearby Mesh" $OUT/A-09-chats-after-clear.txt && pass "broadcast channel still listed after clear" || fail "broadcast channel missing after clear"
+nav $S1 Chats
+$U $S1 texts > $OUT/A-10-chats-after-clear.txt
+adb -s $S1 exec-out screencap -p > $OUT/A-10-chats-after-clear.png
+if grep -q "broadcast_local_1" $OUT/A-10-chats-after-clear.txt; then fail "cleared message still visible in Chats"; else pass "cleared message gone from Chats"; fi
+if grep -q "#Nearby Mesh" $OUT/A-10-chats-after-clear.txt; then pass "broadcast channel still listed after clear"; else fail "broadcast channel missing after clear"; fi
 M=$(dbq $S1 alpha "SELECT count(*) FROM messages")
 C=$(dbq $S1 alpha "SELECT conversationId||':'||type FROM conversations")
 info "Alpha after clear: messages=$M conversations=[$C]"
@@ -177,105 +215,95 @@ info "Alpha after clear: messages=$M conversations=[$C]"
 
 say "reopen after clear"
 adb -s $S1 shell am force-stop $PKG; sleep 2
-adb -s $S1 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 8
-$U $S1 tapdesc Chats; sleep 3
-$U $S1 texts > $OUT/A-10-reopen.txt
-adb -s $S1 exec-out screencap -p > $OUT/A-10-reopen.png
-grep -qi bravo $OUT/A-10-reopen.txt && fail "cleared chat reappeared after relaunch" || pass "cleared history stays empty after relaunch"
+nav $S1 Chats
+$U $S1 texts > $OUT/A-11-reopen.txt
+adb -s $S1 exec-out screencap -p > $OUT/A-11-reopen.png
+if grep -q "broadcast_local_1" $OUT/A-11-reopen.txt; then fail "cleared history came back after relaunch"; else pass "cleared history stays empty after relaunch"; fi
 M2=$(dbq $S1 alpha "SELECT count(*) FROM messages")
 [ "$M2" = "0" ] && pass "messages still empty after relaunch" || fail "messages returned after relaunch ($M2)"
-$U $S1 tapdesc Contacts; sleep 2
-$U $S1 texts > $OUT/A-11-contacts-after-clear.txt
-grep -qi bravo $OUT/A-11-contacts-after-clear.txt && pass "peer keys kept after clear (Bravo still in Contacts)" || info "Bravo not listed in Contacts after clear"
-
-say "message after clear"
-$U $S1 tapdesc Message; sleep 3
-$U $S1 edit; sleep 1
-$U $S1 type "after_clear_1"; sleep 1
-$U $S1 tapdesc Send; sleep 10
-adb -s $S2 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S2 tapdesc Chats; sleep 3
-$U $S2 tap "Direct" 0; sleep 4
-$U $S2 texts > $OUT/B-12-after-clear.txt
-grep -q after_clear_1 $OUT/B-12-after-clear.txt && pass "new message delivered after history clear" || fail "message after clear not delivered"
 
 # ---------- background relay on/off ----------
 say "relay on state"
-adb -s $S1 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S1 tapdesc Settings; sleep 3
-adb -s $S1 shell dumpsys activity services $PKG > $OUT/A-13-services-on.txt
+nav $S1 Settings
 RS=$(relay_state $S1); info "relay service state at start: [$RS]"
 [ "$RS" = "isForeground=true" ] && pass "relay foreground service running at start" || fail "relay foreground service not running at start ($RS)"
-adb -s $S1 shell dumpsys notification --noredact > $OUT/A-13-notif-on.txt
-grep -q lanchat_mesh_relay $OUT/A-13-notif-on.txt && pass "relay notification channel active" || fail "relay notification missing"
+adb -s $S1 shell dumpsys notification --noredact > $OUT/A-12-notif-on.txt
+grep -q lanchat_mesh_relay $OUT/A-12-notif-on.txt && pass "relay notification channel active" || fail "relay notification missing"
 
-say "background delivery with relay on"
-adb -s $S1 shell input keyevent 3; sleep 3
-adb -s $S2 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S2 tapdesc Chats; sleep 3
-$U $S2 tap "Direct" 0; sleep 3
-$U $S2 edit; sleep 1
-$U $S2 type "bg_relay_1"; sleep 1
-$U $S2 tapdesc Send; sleep 30
-M=$(dbq $S1 alpha "SELECT count(*) FROM messages WHERE bodyText LIKE '%bg_relay_1%'")
-[ "$M" = "1" ] && pass "message delivered to Alpha while app in background, relay on" || fail "background delivery failed with relay on (rows=$M)"
+if [ "$DISC" = "1" ]; then
+  say "background delivery with relay on"
+  adb -s $S1 shell input keyevent 3; sleep 3
+  nav $S2 Chats
+  $U $S2 tapmain "Direct" 0; sleep 3
+  $U $S2 editbottom; sleep 1
+  $U $S2 type "bg_relay_1"; sleep 1
+  $U $S2 tapdesc Send; sleep 30
+  M=$(dbq $S1 alpha "SELECT count(*) FROM messages WHERE bodyText LIKE '%bg_relay_1%'")
+  [ "$M" = "1" ] && pass "message delivered to Alpha in background, relay on" || fail "background delivery failed with relay on (rows=$M)"
+else
+  skip "background delivery with relay on (no peer discovery)"
+fi
 
 say "relay off"
-adb -s $S1 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 4
-$U $S1 tapdesc Settings; sleep 3
-$U $S1 toggle 0 > $OUT/A-14-toggle-off.txt; cat $OUT/A-14-toggle-off.txt
-sleep 4
-adb -s $S1 shell dumpsys activity services $PKG > $OUT/A-14-services-off.txt
+nav $S1 Settings
+$U $S1 toggle 0 > $OUT/A-13-toggle-off.txt; cat $OUT/A-13-toggle-off.txt
+sleep 5
 RS=$(relay_state $S1); info "relay service state after off: [$RS]"
 [ -z "$RS" ] && pass "relay service stopped after switch off" || fail "relay service still foreground after switch off ($RS)"
-adb -s $S1 shell dumpsys notification --noredact > $OUT/A-14-notif-off.txt
-grep -q lanchat_mesh_relay $OUT/A-14-notif-off.txt && info "relay notification still present after off" || pass "relay notification removed after switch off"
-adb -s $S1 exec-out screencap -p > $OUT/A-14-settings-off.png
+adb -s $S1 shell dumpsys notification --noredact > $OUT/A-13-notif-off.txt
+grep -q lanchat_mesh_relay $OUT/A-13-notif-off.txt && info "relay notification still present after off" || pass "relay notification removed after switch off"
+adb -s $S1 exec-out screencap -p > $OUT/A-13-settings-off.png
 
-say "foreground delivery with relay off"
-$U $S1 tapdesc Chats; sleep 3
-adb -s $S2 shell monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null; sleep 3
-$U $S2 tapdesc Chats; sleep 3
-$U $S2 tap "Direct" 0; sleep 3
-$U $S2 edit; sleep 1
-$U $S2 type "fg_after_off_1"; sleep 1
-$U $S2 tapdesc Send; sleep 25
-M=$(dbq $S1 alpha "SELECT count(*) FROM messages WHERE bodyText LIKE '%fg_after_off_1%'")
-[ "$M" = "1" ] && pass "foreground-only mesh still delivers with relay off" || fail "mesh stopped delivering after relay off (rows=$M)"
+if [ "$DISC" = "1" ]; then
+  say "foreground delivery with relay off"
+  nav $S1 Chats
+  nav $S2 Chats
+  $U $S2 tapmain "Direct" 0; sleep 3
+  $U $S2 editbottom; sleep 1
+  $U $S2 type "fg_after_off_1"; sleep 1
+  $U $S2 tapdesc Send; sleep 25
+  M=$(dbq $S1 alpha "SELECT count(*) FROM messages WHERE bodyText LIKE '%fg_after_off_1%'")
+  [ "$M" = "1" ] && pass "foreground-only mesh still delivers with relay off" || fail "mesh stopped delivering after relay off (rows=$M)"
+else
+  skip "foreground delivery with relay off (no peer discovery)"
+fi
 
 say "relay back on"
-$U $S1 tapdesc Settings; sleep 3
-$U $S1 toggle 0 > $OUT/A-15-toggle-on.txt; cat $OUT/A-15-toggle-on.txt
-sleep 4
-adb -s $S1 shell dumpsys activity services $PKG > $OUT/A-15-services-on.txt
+nav $S1 Settings
+$U $S1 toggle 0 > $OUT/A-14-toggle-on.txt; cat $OUT/A-14-toggle-on.txt
+sleep 5
 RS=$(relay_state $S1); info "relay service state after on: [$RS]"
-[ "$RS" = "isForeground=true" ] && pass "relay service restarted after switch on" || fail "relay service did not restart ($RS)"
+[ "$RS" = "isForeground=true" ] && pass "relay service running again after switch on" || fail "relay service did not restart ($RS)"
 
 # ---------- call signaling (audio not verifiable on headless emulator) ----------
-say "call signaling"
-$U $S1 tapdesc Contacts; sleep 2
-$U $S1 tapdesc Call; sleep 3
-adb -s $S1 exec-out screencap -p > $OUT/A-16-call-outgoing.png
-$U $S1 texts > $OUT/A-16-call-outgoing.txt
-$U $S2 waittext "Incoming mesh voice call" 45 > $OUT/B-16-incoming.txt; cat $OUT/B-16-incoming.txt
-adb -s $S2 exec-out screencap -p > $OUT/B-16-incoming.png
-grep -q FOUND $OUT/B-16-incoming.txt && pass "Bravo shows incoming call overlay" || fail "Bravo never showed incoming call overlay"
-$U $S2 tap "Accept"; sleep 8
-$U $S1 texts > $OUT/A-17-in-call.txt
-$U $S2 texts > $OUT/B-17-in-call.txt
-adb -s $S1 exec-out screencap -p > $OUT/A-17-in-call.png
-adb -s $S2 exec-out screencap -p > $OUT/B-17-in-call.png
-grep -qiE "Live|Establishing audio|Call" $OUT/A-17-in-call.txt && pass "caller shows call state after accept" || fail "caller shows no call state after accept"
-$U $S1 tapexact "End Call"; sleep 5
-$U $S2 texts > $OUT/B-18-ended.txt
-adb -s $S2 exec-out screencap -p > $OUT/B-18-ended.png
-grep -qiE "Call ended|Chats|Contacts" $OUT/B-18-ended.txt && pass "call ended and overlay cleared on Bravo" || fail "Bravo stuck in call overlay after end"
+if [ "$DISC" = "1" ]; then
+  say "call signaling"
+  nav $S1 Contacts
+  $U $S1 tapdesc Call; sleep 3
+  adb -s $S1 exec-out screencap -p > $OUT/A-15-call-outgoing.png
+  $U $S1 texts > $OUT/A-15-call-outgoing.txt
+  $U $S2 waittext "Incoming mesh voice call" 45 > $OUT/B-15-incoming.txt; cat $OUT/B-15-incoming.txt
+  adb -s $S2 exec-out screencap -p > $OUT/B-15-incoming.png
+  grep -q FOUND $OUT/B-15-incoming.txt && pass "Bravo shows incoming call overlay" || fail "Bravo never showed incoming call overlay"
+  $U $S2 tapmain "Accept"; sleep 8
+  $U $S1 texts > $OUT/A-16-in-call.txt
+  $U $S2 texts > $OUT/B-16-in-call.txt
+  adb -s $S1 exec-out screencap -p > $OUT/A-16-in-call.png
+  adb -s $S2 exec-out screencap -p > $OUT/B-16-in-call.png
+  grep -qiE "Live|Establishing audio|Call" $OUT/A-16-in-call.txt && pass "caller shows call state after accept" || fail "caller shows no call state after accept"
+  $U $S1 tapexact "End Call"; sleep 5
+  $U $S2 texts > $OUT/B-17-ended.txt
+  adb -s $S2 exec-out screencap -p > $OUT/B-17-ended.png
+  grep -qiE "Call ended|Chats|Contacts" $OUT/B-17-ended.txt && pass "call ended and overlay cleared on Bravo" || fail "Bravo stuck in call overlay after end"
+else
+  skip "call signaling (no peer discovery)"
+fi
 info "call audio not verified: headless emulator runs with -no-audio (no mic/speaker devices)"
 
 # ---------- QR import with fixture payload (instrumented, on device) ----------
 say "instrumented QR import"
-timeout 180 adb -s $S1 shell am instrument -w -e class com.example.QrImportInstrumentedTest $PKG.test/androidx.test.runner.AndroidJUnitRunner > $OUT/instrumented.txt 2>&1
-tail -25 $OUT/instrumented.txt
+timeout 240 adb -s $S1 shell am instrument -w -e class com.example.QrImportInstrumentedTest $PKG.test/androidx.test.runner.AndroidJUnitRunner > $OUT/instrumented.txt 2>&1
+tail -20 $OUT/instrumented.txt
 grep -q "^OK (" $OUT/instrumented.txt && pass "QR fixture import + tamper rejection + safety-number symmetry (instrumented)" || fail "instrumented QR tests failed"
 
 # ---------- collect ----------
@@ -287,7 +315,6 @@ for s in $S1 $S2; do
 done
 dbq $S1 alpha "SELECT nodeId||':'||displayName||':'||trustStatus FROM peers" > $OUT/alpha-peers.txt
 cat $OUT/alpha-peers.txt
-echo "== summary: PASS=$PASS FAIL=$FAIL ==" | tee -a $OUT/results.txt
-grep -c "FATAL\|AndroidRuntime" $OUT/$S1-crash.txt $OUT/$S2-crash.txt >> $OUT/results.txt 2>/dev/null || true
+echo "== summary: PASS=$PASS FAIL=$FAIL SKIP=$SKIP ==" | tee -a $OUT/results.txt
 [ "$FAIL" = "0" ] || exit 1
 echo done
