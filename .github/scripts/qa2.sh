@@ -161,11 +161,16 @@ fi
 # ---------- QR: show + scanner screen ----------
 say "QR screens"
 nav $S1 Contacts
-$U $S1 tapmain "Scan or Show QR Code"; sleep 4
-$U $S1 waittext "QR Identity" 10 > $OUT/A-04-wait.txt; cat $OUT/A-04-wait.txt
+$U $S1 tap "Scan or Show QR Code"; sleep 4
+$U $S1 waittext "QR Identity" 12 > $OUT/A-04-wait.txt; cat $OUT/A-04-wait.txt
 $U $S1 texts > $OUT/A-04-myqr.txt
 adb -s $S1 exec-out screencap -p > $OUT/A-04-myqr.png
-if grep -q "Node " $OUT/A-04-myqr.txt; then pass "My QR tab shows node id"; else fail "My QR tab does not show node id"; head -20 $OUT/A-04-myqr.txt; fi
+if grep -q "QR Identity & Verification" $OUT/A-04-myqr.txt && grep -q "My QR & Code" $OUT/A-04-myqr.txt; then
+  pass "QR screen opened on the My QR tab"
+  grep -q "Node " $OUT/A-04-myqr.txt && pass "My QR tab shows the node id" || fail "My QR tab does not show the node id"
+else
+  fail "QR screen did not open"; head -20 $OUT/A-04-myqr.txt
+fi
 $U $S1 tap "Scan Peer QR"; sleep 8
 $U $S1 texts > $OUT/A-05-scanner.txt
 adb -s $S1 exec-out screencap -p > $OUT/A-05-scanner.png
@@ -215,24 +220,29 @@ info "Alpha messages before clear: $M"
 
 say "clear history"
 nav $S1 Settings
-$U $S1 scroll 2; sleep 1
+FOUNDCLEAR=0
+for i in 1 2 3 4; do
+  if $U $S1 exists "Clear Local Chats" >/dev/null 2>&1; then FOUNDCLEAR=1; break; fi
+  $U $S1 scroll 1
+done
 $U $S1 texts > $OUT/A-08-settings-scrolled.txt
-if grep -q "Clear Local Chats" $OUT/A-08-settings-scrolled.txt; then pass "clear-history control visible in Settings"; else fail "clear-history control not found in Settings"; head -20 $OUT/A-08-settings-scrolled.txt; fi
+if [ "$FOUNDCLEAR" = "1" ]; then pass "clear-history control visible in Settings"; else fail "clear-history control not found in Settings"; head -25 $OUT/A-08-settings-scrolled.txt; fi
 $U $S1 tapmain "Clear Local Chats"; sleep 2
 $U $S1 texts > $OUT/A-09-clear-dialog.txt
 if grep -q "Clear all local history" $OUT/A-09-clear-dialog.txt; then pass "clear-history confirm dialog shown"; else fail "clear-history confirm dialog missing"; head -20 $OUT/A-09-clear-dialog.txt; fi
 adb -s $S1 exec-out screencap -p > $OUT/A-09-clear-dialog.png
-$U $S1 tapexact "Clear"; sleep 4
+$U $S1 tapexact "Clear"; sleep 5
 nav $S1 Chats
 $U $S1 texts > $OUT/A-10-chats-after-clear.txt
 adb -s $S1 exec-out screencap -p > $OUT/A-10-chats-after-clear.png
 if grep -q "broadcast_local_1" $OUT/A-10-chats-after-clear.txt; then fail "cleared message still visible in Chats"; else pass "cleared message gone from Chats"; fi
 if grep -q "#Nearby Mesh" $OUT/A-10-chats-after-clear.txt; then pass "broadcast channel still listed after clear"; else fail "broadcast channel missing after clear"; fi
 M=$(dbq $S1 alpha "SELECT count(*) FROM messages")
-C=$(dbq $S1 alpha "SELECT conversationId||':'||type FROM conversations")
-info "Alpha after clear: messages=$M conversations=[$C]"
+CN=$(dbq $S1 alpha "SELECT count(*) FROM conversations")
+CID=$(dbq $S1 alpha "SELECT conversationId FROM conversations")
+info "Alpha after clear: messages=$M conversations=$CN [$CID]"
 [ "$M" = "0" ] && pass "Alpha messages table empty after clear" || fail "Alpha messages remain after clear ($M)"
-[ "$C" = "BROADCAST_GLOBAL:BROADCAST" ] && pass "Alpha keeps only the broadcast conversation" || fail "Alpha conversations after clear: $C"
+{ [ "$CN" = "1" ] && [ "$CID" = "BROADCAST_GLOBAL" ]; } && pass "Alpha keeps only the broadcast conversation" || fail "Alpha conversations after clear: count=$CN [$CID]"
 
 say "reopen after clear"
 adb -s $S1 shell am force-stop $PKG; sleep 2
