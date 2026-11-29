@@ -117,7 +117,9 @@ class LanChatRepository(
         mediaTransferDao.clearAll()
         dtnRelayDao.clearAll()
         seenPacketDao.clearAll()
-        conversationDao.deleteAllUserConversations()
+        // Delete the broadcast row too: the chat list shows its last-message preview,
+        // so keeping it would leave cleared text on screen. It is recreated just below.
+        conversationDao.clearAllConversations()
         meshRouter.ensureBroadcastConversation()
     }
 }
